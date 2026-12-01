@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>RikkaHub → Polaris 转换</title>
+<style>
+:root{--bg:#12131a;--card:#1d1f28;--line:#2b2f3a;--txt:#e9eaf0;--sub:#949bab;--acc:#7c9cff;--warn:#ffb86b;--ok:#6fd39a;--err:#ff8b8b}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{background:var(--bg);color:var(--txt);font-family:-apple-system,"Noto Sans SC",system-ui,sans-serif;line-height:1.65;padding:18px 16px 60px;max-width:720px;margin:0 auto}
+h1{font-size:19px;font-weight:600;letter-spacing:.3px}
+.sub{color:var(--sub);font-size:12.5px;margin:6px 0 20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px}
+.drop{border:1.5px dashed var(--line);border-radius:13px;padding:30px 16px;text-align:center;color:var(--sub);cursor:pointer;transition:.18s;font-size:14px}
+.drop.on,.drop:active{border-color:var(--acc);color:var(--acc)}
+.drop input{display:none}
+button{background:var(--acc);color:#0e1018;border:0;border-radius:12px;padding:14px;font-size:15px;font-weight:600;width:100%;margin-top:14px;cursor:pointer;font-family:inherit}
+button:disabled{opacity:.35;cursor:default}
+.bar{height:4px;background:#262a35;border-radius:2px;overflow:hidden;margin-top:14px;display:none}
+.bar.show{display:block}
+.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .25s}
+#log{font-size:12.5px;color:var(--sub);white-space:pre-wrap;margin-top:12px;min-height:1px;word-break:break-all}
+#log .e{color:var(--err)}
+#log .o{color:var(--ok)}
+.stats{display:flex;gap:10px;flex-wrap:wrap;margin-top:4px}
+.stats div{background:#252833;border-radius:10px;padding:9px 14px;font-size:12px;color:var(--sub)}
+.stats b{display:block;font-size:18px;color:var(--ok);font-weight:600}
+.conv{border-top:1px solid var(--line);padding:10px 0;font-size:13px}
+.conv h3{font-size:13.5px;font-weight:600;margin-bottom:2px;color:var(--txt)}
+.conv .m{color:var(--sub);font-size:11.5px}
+.note{font-size:12px;color:var(--warn);margin-top:10px;line-height:1.7}
+code{background:#262a35;padding:1px 5px;border-radius:4px;font-size:11.5px}
+</style>
+</head>
+<body>
+
+<h1>RikkaHub → Polaris</h1>
+<div class="sub">全程在手机本地跑，任何数据都不上传。选 RikkaHub 的备份 <code>.zip</code> 或 <code>.db</code>，直接生成 Polaris 能导入的 zip。</div>
+
+<div class="card">
+  <label class="drop" id="drop">
+    <input type="file" id="file" accept=".db,.sqlite,.sqlite3,.zip">
+    <span id="dropText">点这里选文件<br><span style="font-size:12px;opacity:.7">（.zip 备份包或 .db 都行）</span></span>
+  </label>
+  <button id="go" disabled>开始转换</button>
+  <div class="bar" id="bar"><i></i></div>
+  <div id="log"></div>
+</div>
+
+<div class="card" id="result" style="display:none">
+  <div class="stats" id="stats"></div>
+  <div id="list"></div>
+</div>
+
+<div class="card" style="border-color:#3a2f20">
+  <div class="note" style="margin-top:0">
+    · 只搬聊天记录：正文、角色、时间、思考过程。图片和文件不做实体，正文里留 <code>[图片]</code> 这类标记。<br>
+    · 人设、记忆文档、设置留空——Polaris 里自己重新建。<br>
+    · <b>文件太大容易内存不够。</b>269MB 的库手机上很可能挂了。建议先在 RikkaHub 里只备份你要转的那几个会话，再来跑。
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/sql-wasm.js"></script>
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  var drop = $('drop'), fileInput = $('file'), dropText = $('dropText');
+  var go = $('go'), bar = $('bar'), barFill = bar.querySelector('i'), logEl = $('log');
+  var resultCard = $('result'), statsEl = $('stats'), listEl = $('list');
+  var picked = null, busy = false;
+
+  function say(msg, cls){
+    var s = document.createElement('div');
+    if(cls) s.className = cls;
+    s.textContent = msg;
+    logEl.appendChild(s);
+  }
+  function progress(p){
+    bar.classList.add('show');
+    barFill.style.width = Math.max(0, Math.min(100, p)) + '%';
+  }
+  function tick(){ return new Promise(function(r){ setTimeout(r, 0); }); }
+
+  fileInput.addEventListener('change', function(e){
+    var f = e.target.files[0];
+    if(!f) return;
+    picked = f;
+    dropText.innerHTML = '已选：' + f.name + '<br><span style="font-size:12px;opacity:.7">' + (f.size/1048576).toFixed(1) + ' MB</span>';
+    go.disabled = false;
+  });
+  ['dragover','dragenter'].forEach(function(ev){
+    drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.add('on'); });
+  });
+  ['dragleave','drop'].forEach(function(ev){
+    drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.remove('on'); });
+  });
+  drop.addEventListener('drop', function(e){
+    var f = e.dataTransfer.files[0];
+    if(!f) return;
+    picked = f;
+    dropText.innerHTML = '已选：' + f.name + '<br><span style="font-size:12px;opacity:.7">' + (f.size/1048576).toFixed(1) + ' MB</span>';
+    go.disabled = false;
+  });
+
+  // ---------- 工具 ----------
+  var TZOFF = 8 * 3600000;
+
+  function toMs(v){
+    if(v === null || v === undefined || v === '') return null;
+    if(typeof v === 'number'){
+      if(!isFinite(v) || v <= 0) return null;
+      return v > 1e11 ? Math.round(v) : Math.round(v * 1000);
+    }
+    var s = String(v).trim();
+    if(/^\d+$/.test(s)){
+      var n = Number(s);
+      if(!n) return null;
+      return n > 1e11 ? n : n * 1000;
+    }
+    var m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?/);
+    if(m){
+      var ms = m[7] ? Math.round(parseFloat('0.' + m[7]) * 1000) : 0;
+      return Date.UTC(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +(m[6]||0), ms) - TZOFF;
+    }
+    var t = Date.parse(s);
+    return isNaN(t) ? null : t;
+  }
+
+  function findTable(db, cands){
+    var r = db.exec("SELECT name FROM sqlite_master WHERE type='table'");
+    if(!r.length) return {name:null, all:[]};
+    var all = r[0].values.map(function(v){ return v[0]; });
+    for(var i=0;i<cands.length;i++){ if(all.indexOf(cands[i]) >= 0) return {name:cands[i], all:all}; }
+    return {name:null, all:all};
+  }
+
+  function q(db, sql, params){
+    var st = db.prepare(sql);
+    try{
+      if(params) st.bind(params);
+      var out = [];
+      while(st.step()) out.push(st.getAsObject());
+      return out;
+    } finally { st.free(); }
+  }
+
+  function extractParts(parts){
+    var texts = [], thinks = [], atts = [];
+    if(!Array.isArray(parts)) return {text:'', think:''};
+    for(var i=0;i<parts.length;i++){
+      var p = parts[i];
+      if(typeof p === 'string'){ if(p) texts.push(p); continue; }
+      if(!p || typeof p !== 'object') continue;
+      var t = String(p.type || '').toLowerCase();
+      if(t === 'text'){ if(typeof p.text === 'string' && p.text) texts.push(p.text); }
+      else if(t === 'reasoning'){ var rr = p.reasoning || p.text || ''; if(rr) thinks.push(rr); }
+      else if(t === 'image') atts.push('[图片]');
+      else if(t === 'video') atts.push('[视频]');
+      else if(t === 'audio') atts.push('[音频]');
+      else if(t === 'document') atts.push('[文件: ' + (p.fileName || '未命名') + ']');
+      else if(t === 'tool') atts.push('[工具: ' + (p.toolName || '') + ']');
+      else if(t === 'tool_call') atts.push('[工具调用: ' + (p.toolName || '') + ']');
+      else if(t === 'tool_result' || t === 'server_tool' || t === 'search') atts.push('[工具结果]');
+      else if(t === 'notice') atts.push('[' + (p.title || '') + '] ' + (p.text || ''));
+      else if(typeof p.text === 'string' && p.text) texts.push(p.text);
+    }
+    var body = texts.filter(Boolean).join('\n');
+    if(atts.length) body = (body ? body + '\n' : '') + atts.join('\n');
+    return {text: body.trim(), think: thinks.filter(Boolean).join('\n')};
+  }
+
+  function readAsBytes(file){
+    return new Promise(function(res, rej){
+      var fr = new FileReader();
+      fr.onload = function(){ res(new Uint8Array(fr.result)); };
+      fr.onerror = function(){ rej(new Error('读文件失败')); };
+      fr.readAsArrayBuffer(file);
+    });
+  }
+
+  // ---------- 主流程 ----------
+  go.addEventListener('click', async function(){
+    if(busy || !picked) return;
+    busy = true;
+    go.disabled = true;
+    logEl.textContent = '';
+    resultCard.style.display = 'none';
+    progress(0);
+
+    try{
+      if(typeof JSZip === 'undefined' || typeof initSqlJs === 'undefined'){
+        throw new Error('解析库没加载出来，检查网络后刷新页面');
+      }
+      var sizeMB = picked.size / 1048576;
+      say('文件 ' + sizeMB.toFixed(1) + ' MB');
+
+      var bytes;
+      if(/\.zip$/i.test(picked.name)){
+        say('是压缩包，正在里面找数据库…');
+        var zipIn = await JSZip.loadAsync(await picked.arrayBuffer());
+        var entry = null;
+        Object.keys(zipIn.files).forEach(function(k){
+          var f = zipIn.files[k];
+          if(!f.dir && /\.(db|sqlite|sqlite3)$/i.test(f.name) && !entry) entry = f;
+        });
+        if(!entry) throw new Error('压缩包里没有 .db 文件');
+        say('找到：' + entry.name);
+        bytes = new Uint8Array(await entry.async('arraybuffer'));
+        progress(10);
+      } else {
+        progress(10);
+        bytes = await readAsBytes(picked);
+      }
+
+      say('加载 SQLite 引擎…');
+      var SQL = await initSqlJs({ locateFile: function(f){
+        return 'https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/' + f;
+      }});
+      progress(20);
+
+      say('解析数据库…');
+      var db = new SQL.Database(bytes);
+      bytes = null;
+
+      var ct = findTable(db, ['ConversationEntity','conversation','conversations','chat_threads']);
+      var nt = findTable(db, ['message_node','MessageNodeEntity','message_nodes','messages']);
+      if(!ct.name || !nt.name){
+        throw new Error('找不到会话表/消息表。库里现有表：' + ct.all.join(', '));
+      }
+      say('表：' + ct.name + ' / ' + nt.name);
+
+      var convRows = q(db, 'SELECT * FROM "' + ct.name + '"');
+      say('会话 ' + convRows.length + ' 个，开始转…');
+      progress(25);
+
+      var convOut = [];
+      var totalMsg = 0;
+      var previews = [];
+
+      for(var i=0;i<convRows.length;i++){
+        var c = convRows[i];
+        var cid = String(c.id);
+        var cStart = toMs(c.create_at) || 0;
+        var cEnd = toMs(c.update_at) || cStart;
+
+        var nodes = q(db,
+          'SELECT messages, select_index FROM "' + nt.name + '" WHERE conversation_id = ? ORDER BY node_index',
+          [cid]);
+
+        var msgs = [];
+        var lastAssistant = null;
+
+        for(var j=0;j<nodes.length;j++){
+          var raw = nodes[j].messages;
+          var arr;
+          try { arr = JSON.parse(raw); } catch(e){ continue; }
+          if(!Array.isArray(arr) || !arr.length) continue;
+          var sel = nodes[j].select_index;
+          var m = (typeof sel === 'number' && sel >= 0 && sel < arr.length) ? arr[sel] : arr[0];
+          if(!m || typeof m !== 'object') continue;
+
+          var ex = extractParts(m.parts);
+          var role = String(m.role || '').toLowerCase();
+          var t = toMs(m.createdAt);
+
+          if(role === 'tool' || role === 'tool_result'){
+            if(lastAssistant && ex.text) lastAssistant.content += '\n[工具] ' + ex.text;
+            continue;
+          }
+          if(role !== 'user' && role !== 'assistant' && role !== 'system') role = 'assistant';
+          if(!ex.text && !ex.think) continue;
+          if(role === 'system' && !ex.text) continue;
+
+          if(!t) t = msgs.length ? msgs[msgs.length-1].timestamp : cStart;
+
+          var item = {
+            id: String(m.id || (cid + '-' + msgs.length)),
+            role: role,
+            content: ex.text,
+            timestamp: t,
+            origin: role === 'user' ? 'user-input' : (role === 'system' ? 'system-note' : 'assistant-reply')
+          };
+          if(ex.think) item.thinkingText = ex.think;
+          if(role === 'assistant') lastAssistant = item;
+          msgs.push(item);
+        }
+
+        if(!msgs.length) continue;
+        totalMsg += msgs.length;
+
+        var title = String(c.title || '').trim() || ('会话 ' + cid.slice(0,8));
+        convOut.push({
+          id: cid,
+          title: title,
+          kind: 'direct',
+          collaboratorId: null,
+          messages: msgs,
+          pinnedAt: c.is_pinned ? (cEnd || cStart) : null,
+          updatedAt: cEnd || cStart
+        });
+        previews.push({ title: title, n: msgs.length });
+
+        if(i % 5 === 0){
+          progress(25 + Math.round(55 * i / Math.max(1, convRows.length)));
+          if(i % 20 === 0) await tick();
+        }
+      }
+      db.close();
+      progress(82);
+      say('转出 ' + convOut.length + ' 个会话 / ' + totalMsg + ' 条消息');
+
+      // ---------- 拼 Polaris 包 ----------
+      say('打包…');
+      var chatJson = '{"conversations":[' + convOut.map(function(c){
+        return JSON.stringify(c);
+      }).join(',') + '],"activeConversationId":null,"loadedConversationIds":' +
+        JSON.stringify(convOut.map(function(c){ return c.id; })) + '}';
+
+      var manifest = {
+        format: 'polaris-export',
+        completeness: 'complete',
+        version: 1,
+        createdAt: Date.now(),
+        appVersion: '1.0.81',
+        stores: {
+          space: 'stores/space.json',
+          chat: 'stores/chat.json',
+          collection: 'stores/collection.json',
+          persona: 'stores/persona.json',
+          personaMemoryDocContent: 'stores/persona-memory-doc-content.json',
+          runtime: 'stores/runtime.json'
+        },
+        assets: { count: 0, imageCount: 0, attachmentCount: 0, index: 'assets/index.json' }
+      };
+
+      var zip = new JSZip();
+      zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+      zip.file('stores/chat.json', chatJson);
+      zip.file('stores/space.json', '{}');
+      zip.file('stores/collection.json', JSON.stringify({
+        cards: [], imageCards: [], projectFiles: [], workspaceReferenceDocs: [],
+        roomProjects: [], deletedBundledCardIds: []
+      }, null, 2));
+      zip.file('stores/persona.json', JSON.stringify({ personas: [], activeCollaboratorId: null }, null, 2));
+      zip.file('stores/persona-memory-doc-content.json', JSON.stringify({ version: 1, docs: {} }, null, 2));
+      zip.file('stores/runtime.json', JSON.stringify({ providers: [] }, null, 2));
+      zip.file('assets/index.json', '[]');
+      chatJson = null;
+
+      var blob = await zip.generateAsync(
+        { type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } },
+        function(meta){ progress(82 + Math.round(meta.percent * 0.18)); }
+      );
+
+      progress(100);
+      var name = 'polaris-export.zip';
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 60000);
+
+      say('完成，已开始下载 ' + name + '（' + (blob.size/1048576).toFixed(1) + ' MB）', 'o');
+
+      statsEl.innerHTML =
+        '<div><b>' + convOut.length + '</b>会话</div>' +
+        '<div><b>' + totalMsg + '</b>消息</div>' +
+        '<div><b>' + (blob.size/1048576).toFixed(1) + '</b>MB</div>';
+      listEl.innerHTML = previews.slice(0, 30).map(function(p){
+        return '<div class="conv"><h3>' + esc(p.title) + '</h3><div class="m">' + p.n + ' 条</div></div>';
+      }).join('') + (previews.length > 30 ? '<div class="conv"><div class="m">…还有 ' + (previews.length - 30) + ' 个会话</div></div>' : '');
+      resultCard.style.display = 'block';
+
+      say('去 Polaris → 设置 → 导入备份，选这个 zip。');
+    } catch(err){
+      console.error(err);
+      say('出错了：' + (err && err.message ? err.message : err), 'e');
+      if(err && err.stack) say(err.stack.split('\n').slice(0,4).join('\n'), 'e');
+    } finally {
+      busy = false;
+      go.disabled = false;
+    }
+  });
+
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  }
+})();
+</script>
+</body>
+</html>
